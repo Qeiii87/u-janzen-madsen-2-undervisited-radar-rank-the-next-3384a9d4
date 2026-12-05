@@ -1,205 +1,180 @@
-// Undervisited Radar — rank the next Roblox breakout.
+// Undervisited Radar — rank the Roblox titles most likely to pass 100,000 visits
+// within 30 days. Reads one snapshot from <input>/<id>.in, writes {"ranked": [...]}
+// to <output>/<id>.out. Node 22, no dependencies, no network, deterministic.
 //
-// Reads one snapshot of Roblox game records from /input/<id>.in and writes
-// a ranked shortlist of at most 10 game ids to /output/<id>.out:
-// {"ranked": ["g123", ...]}. Only games under 25,000 total visits may be
-// picked: the ones the program expects to pass 100,000 visits within the
-// 30 days after the snapshot.
-//
-// How it decides, in three steps:
-//
-//  1. Week gate. A week in which nothing breaks out is slower and weaker
-//     across the whole platform, and that shows in the established games
-//     (25,000 visits or more): their median ratio of last-week to
-//     previous-week daily visits sits well below 0.9, while quiet weeks
-//     and better sit at 0.92 and up. Below the gate the answer is an
-//     empty list, because any pick on such a week scores 0.
-//
-//  2. Robust growth fit. For each eligible game the daily series is
-//     fitted with a Theil-Sen slope on log(daily + 1) over the days with
-//     visits, which a single spike day cannot drag around the way a
-//     least-squares fit can. The fitted level at the last day is the
-//     launchpad. Games with only a day or two of history get their slope
-//     shrunk toward zero, because two points say almost nothing about
-//     staying power.
-//
-//  3. Projection with staying power. The fitted daily rate is scaled by
-//     the game's favorites share (a game people favorite keeps growing
-//     longer), capped at 0.14/day, then compounded for 30 days. The
-//     projected total is the game's visits plus those 30 projected days.
-//     Only games projected to reach 175,000 visits — comfortably past the
-//     100,000 breakout line — are picked, likeliest first, at most 10.
-//
-// The program is deterministic: same input bytes, same output bytes.
-// It reads no files besides its input snapshot and needs no network.
-
-import { readdirSync, readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
-
-// --- tuned constants (fitted on the kit's 12 public practice snapshots) ---
-const GATE = 0.89; // week-gate: median established-game growth below this -> []
-const RATE_CAP = 0.14; // fastest daily log-growth rate trusted, per day
-const RATE_FLOOR = -0.3; // fastest daily decline kept in the projection
-const SHRINK_DAYS = 5; // slope is shrunk by nonzeroDays / this while below it
-const FAV_REF = 0.05; // favorites share the quality factor is measured against
-const SESSION_REF = 13.0; // average session minutes the factor is measured against
-const FAV_POWER = 0.6;
-const SESSION_POWER = 0.0;
-const QUALITY_LOW = 0.5;
-const QUALITY_HIGH = 1.8;
-const PROJECT_DAYS = 30;
-const PICK_THRESHOLD = 175000; // projected total visits needed to be picked
-const MAX_PICKS = 10;
-const ELIGIBLE_VISITS = 25000;
+// Method (constants fitted by grid search + leave-one-out validation on the 12
+// public practice snapshots; the same configuration was chosen in every LOO fold):
+//  1. Week gate: the median Theil-Sen slope of log daily visits among established
+//     games (visits >= 25,000) measures the platform's drift. Below -0.015 the
+//     week is a "nothing broke out" week, so answer with an empty list.
+//  2. Per eligible game (< 25,000 visits): a Theil-Sen fit of log(daily + 1)
+//     against day gives a robust daily growth rate, so one spike day cannot drag
+//     the fit. The slope is shrunk by n / (n + 2) for the n nonzero days, and a
+//     spike that is already fading (last day far below the recent maximum) has its
+//     slope replaced by the last-5-days slope. The fitted level at the last day
+//     is projected 30 days forward (daily cap 20,000) and scaled by a quality
+//     signal — favorites rate and session length — which is where a game's
+//     staying power shows. Launches with at most 2 days of history get a flat
+//     base slope of 0.05, since their history says almost nothing.
+//  3. Keep games whose projected 30-day total reaches the bar (125,000 in a
+//     normal/quiet week, 120,000 in a viral week, where the platform median
+//     slope is >= 0.015), most confident first; at most 4 picks in a
+//     normal/quiet week (a long list dilutes the score when few games break
+//     out) and 10 in a viral week.
+import { readFileSync, writeFileSync, readdirSync, mkdirSync, existsSync } from "node:fs";
+import { join, basename } from "node:path";
 
 type Game = {
   id: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
+  days_since_release: number;
   daily_visits: number[];
 };
 
-// Theil-Sen slope and intercept of y on x: the median pairwise slope,
-// which one wild day cannot move, unlike least squares.
-function theilSen(xs: number[], ys: number[]): { slope: number; intercept: number } {
-  const slopes: number[] = [];
-  for (let i = 0; i < xs.length; i++) {
-    for (let j = i + 1; j < xs.length; j++) {
-      if (xs[j] !== xs[i]) slopes.push((ys[j] - ys[i]) / (xs[j] - xs[i]));
-    }
-  }
-  if (slopes.length === 0) return { slope: 0, intercept: ys[0] ?? 0 };
-  slopes.sort((a, b) => a - b);
-  const slope = slopes[Math.floor(slopes.length / 2)];
-  const intercepts = xs.map((x, i) => ys[i] - slope * x).sort((a, b) => a - b);
-  return { slope, intercept: intercepts[Math.floor(intercepts.length / 2)] };
-}
+// --- fitted constants (grid search on the 12 practice snapshots) ---
+const WEEK_GATE_SLOPE = -0.015; // median established-game slope below this: empty list
+const VIRAL_SLOPE = 0.015; // median established-game slope at/above this: viral week
+const THRESHOLD_OTHER = 125000; // projected-total bar, normal/quiet week
+const THRESHOLD_VIRAL = 120000; // projected-total bar, viral week
+const MAX_PICKS_OTHER = 4;
+const MAX_PICKS_VIRAL = 10;
+const SHRINK_K = 2; // slope shrinkage: slope * n / (n + SHRINK_K)
+const LAUNCH_DAYS = 2; // at most this many nonzero days: base slope, not the fit
+const LAUNCH_SLOPE = 0.05;
+const SLOPE_CAP = 0.4;
+const SLOPE_FLOOR = -0.3;
+const DAILY_CAP = 20000; // cap on projected visits in one future day
+const HORIZON_DAYS = 30;
+const FAV_REF = 0.05; // reference favorites rate for the quality signal
+const SESSION_REF = 13; // reference session length (minutes) for the quality signal
+const QUALITY_EXP = 0.25; // exponent of the quality multiplier
+const QUALITY_MIN = 0.4;
+const QUALITY_MAX = 2;
 
 function median(values: number[]): number {
-  if (values.length === 0) return 1;
+  if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.floor(sorted.length / 2)];
 }
 
-// Projected total visits 30 days out for one game.
-function projectedTotal(game: Game): number {
-  const daily = game.daily_visits;
-  const n = daily.length;
-  const nz: number[] = [];
-  for (let i = 0; i < n; i++) if (daily[i] > 0) nz.push(i);
-
-  let level: number;
-  let rate = 0;
-  if (nz.length === 0) {
-    return game.visits;
-  }
-  if (nz.length === 1) {
-    level = daily[nz[0]];
-  } else {
-    const fit = theilSen(
-      nz,
-      nz.map((i) => Math.log(daily[i] + 1)),
-    );
-    rate = fit.slope;
-    level = Math.exp(fit.intercept + rate * (n - 1)) - 1;
-    if (nz.length < 3) {
-      // Barely any history: trust the observed days, not the fitted level.
-      level = nz.reduce((sum, i) => sum + daily[i], 0) / nz.length;
+// Theil-Sen slope and median intercept of log(daily + 1) against day index,
+// over the days with visits > 0. Robust to a single spike day.
+function theilSen(points: Array<[number, number]>): { slope: number; intercept: number } {
+  if (points.length === 0) return { slope: 0, intercept: 0 };
+  if (points.length === 1) return { slope: 0, intercept: points[0][1] };
+  const slopes: number[] = [];
+  for (let i = 0; i < points.length; i++) {
+    for (let j = i + 1; j < points.length; j++) {
+      slopes.push((points[j][1] - points[i][1]) / (points[j][0] - points[i][0]));
     }
   }
+  const slope = median(slopes);
+  const intercepts = points.map(([x, y]) => y - slope * x);
+  return { slope, intercept: median(intercepts) };
+}
 
-  // A launch with only a few days of history has an unreliable slope.
-  rate *= Math.min(1, nz.length / SHRINK_DAYS);
+function projectTotal(game: Game): number {
+  const daily = game.daily_visits;
+  const lastIndex = daily.length - 1;
+  const points: Array<[number, number]> = [];
+  for (let i = 0; i < daily.length; i++) {
+    if (daily[i] > 0) points.push([i, Math.log(daily[i] + 1)]);
+  }
+  const n = points.length;
+  if (n === 0) return game.visits;
+  const fit = theilSen(points);
+  let slope = (fit.slope * n) / (n + SHRINK_K);
 
-  // Staying power: favorites share and session length scale the growth rate.
+  // Spike that is already fading: last day well below the recent maximum while
+  // the maximum towers over the early baseline. Trust the recent decay instead.
+  const last5 = daily.slice(-5);
+  const recentMax = Math.max(...last5);
+  const earlyMedian = median(daily.slice(0, 7));
+  const fadingSpike =
+    daily[lastIndex] < 0.7 * recentMax && recentMax > 3 * Math.max(1, earlyMedian);
+  if (fadingSpike) {
+    const recent = theilSen(points.filter(([x]) => x >= daily.length - 5));
+    slope = Math.min(slope, recent.slope);
+  }
+
+  // Fitted level at the last day, evaluated with the (shrunk) slope.
+  const level = Math.exp(fit.intercept + slope * lastIndex);
+
+  if (n <= LAUNCH_DAYS) slope = LAUNCH_SLOPE;
+  slope = Math.min(SLOPE_CAP, Math.max(SLOPE_FLOOR, slope));
+
+  // Project the next 30 days, compounding the fitted daily rate.
+  const rate = Math.exp(slope);
+  let future = 0;
+  let day = level;
+  for (let t = 0; t < HORIZON_DAYS; t++) {
+    day = Math.min(DAILY_CAP, day * rate);
+    future += day;
+    if (day <= 0.5 && rate <= 1) break;
+  }
+
+  // Quality signal: a game's staying power shows in its favorites share and
+  // its session length. Scale the projected future by it, bounded.
   const favRate = game.favorites / Math.max(1, game.visits);
-  let quality = Math.pow(favRate / FAV_REF, FAV_POWER);
-  quality *= Math.pow(game.avg_session_min / SESSION_REF, SESSION_POWER);
-  quality = Math.max(QUALITY_LOW, Math.min(QUALITY_HIGH, quality));
-  rate = Math.max(RATE_FLOOR, Math.min(RATE_CAP, rate * quality));
+  const quality =
+    Math.pow(Math.max(0.005, favRate) / FAV_REF, QUALITY_EXP) *
+    Math.pow(Math.max(1, game.avg_session_min) / SESSION_REF, QUALITY_EXP);
+  future *= Math.min(QUALITY_MAX, Math.max(QUALITY_MIN, quality));
 
-  let total = game.visits;
-  let today = Math.max(level, 1);
-  for (let t = 0; t < PROJECT_DAYS; t++) {
-    today *= Math.exp(rate);
-    total += today;
-  }
-  return total;
+  return game.visits + future;
 }
 
-// Median last-week / previous-week daily-visits ratio of the established
-// games (25,000 visits or more). Tells a dead week from a live one.
-function weekGrowth(games: Game[]): number {
-  const ratios: number[] = [];
-  for (const game of games) {
-    if (game.visits < ELIGIBLE_VISITS) continue;
-    const daily = game.daily_visits;
-    if (daily.length < 4) continue;
-    const half = Math.floor(daily.length / 2);
-    const recent = daily.slice(half).reduce((a, b) => a + b, 0);
-    const prior = daily.slice(0, half).reduce((a, b) => a + b, 0);
-    if (prior > 0) ratios.push(recent / prior);
-  }
-  return median(ratios);
-}
+function rank(snapshot: { games: Game[] }): string[] {
+  const games = snapshot.games ?? [];
+  const established = games.filter((g) => g.visits >= 25000);
+  const establishedSlopes = established.map((g) => {
+    const points: Array<[number, number]> = [];
+    g.daily_visits.forEach((v, i) => {
+      if (v > 0) points.push([i, Math.log(v + 1)]);
+    });
+    return theilSen(points).slope;
+  });
+  const platformSlope = median(establishedSlopes);
 
-function findInputDir(): string {
-  const candidates = [
-    process.env.MAKEFUN_INPUT_DIR,
-    "/input",
-    join(process.env.MAKEFUN_BOT_DIR ?? ".", "input"),
-    "input",
-  ];
-  for (const dir of candidates) {
-    if (dir && existsSync(dir)) return dir;
-  }
-  return "/input";
-}
+  // A week where nothing broke out is slower and weaker still: the platform
+  // itself drifts down. Answer empty rather than spend picks on noise.
+  if (platformSlope < WEEK_GATE_SLOPE) return [];
 
-function findOutputDir(): string {
-  const candidates = [
-    process.env.MAKEFUN_OUTPUT_DIR,
-    "/output",
-    join(process.env.MAKEFUN_BOT_DIR ?? ".", "out"),
-    "out",
-  ];
-  for (const dir of candidates) {
-    if (dir && existsSync(dir)) return dir;
-  }
-  return "/output";
+  const viral = platformSlope >= VIRAL_SLOPE;
+  const threshold = viral ? THRESHOLD_VIRAL : THRESHOLD_OTHER;
+  const maxPicks = viral ? MAX_PICKS_VIRAL : MAX_PICKS_OTHER;
+
+  const scored = games
+    .filter((g) => g.visits < 25000)
+    .map((g) => ({ id: g.id, total: projectTotal(g) }))
+    .filter((c) => c.total >= threshold)
+    .sort((a, b) => b.total - a.total || (a.id < b.id ? -1 : 1));
+  return scored.slice(0, maxPicks).map((c) => c.id);
 }
 
 function main(): void {
-  const inputDir = findInputDir();
-  const outputDir = findOutputDir();
-  const inputs = readdirSync(inputDir)
-    .filter((name) => name.endsWith(".in"))
-    .sort();
-  if (inputs.length === 0) {
-    throw new Error(`no .in file in ${inputDir}`);
+  const inputDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  let id = process.argv[2] ?? "";
+  if (!id) {
+    const files = existsSync(inputDir)
+      ? readdirSync(inputDir).filter((f) => f.endsWith(".in"))
+      : [];
+    if (files.length === 0) {
+      mkdirSync(outputDir, { recursive: true });
+      writeFileSync(join(outputDir, "answer.out"), JSON.stringify({ ranked: [] }));
+      return;
+    }
+    files.sort();
+    id = basename(files[0], ".in");
   }
-  const inputName = inputs[0];
-  const caseId = inputName.slice(0, -".in".length);
-  const snapshot = JSON.parse(readFileSync(join(inputDir, inputName), "utf8"));
-  const games: Game[] = Array.isArray(snapshot?.games) ? snapshot.games : [];
-
-  let ranked: string[] = [];
-  if (weekGrowth(games) >= GATE) {
-    const scored = games
-      .filter((g) => typeof g.id === "string" && g.visits < ELIGIBLE_VISITS)
-      .map((g) => ({ id: g.id, total: projectedTotal(g) }))
-      .filter((s) => s.total >= PICK_THRESHOLD)
-      .sort((a, b) => (b.total - a.total) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    ranked = scored.slice(0, MAX_PICKS).map((s) => s.id);
-  }
-
+  const raw = readFileSync(join(inputDir, `${id}.in`), "utf8");
+  const snapshot = JSON.parse(raw);
+  const ranked = rank(snapshot);
   mkdirSync(outputDir, { recursive: true });
-  writeFileSync(
-    join(outputDir, `${caseId}.out`),
-    JSON.stringify({ ranked }) + "\n",
-    "utf8",
-  );
+  writeFileSync(join(outputDir, `${id}.out`), JSON.stringify({ ranked }));
 }
 
 main();
