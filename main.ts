@@ -11,7 +11,11 @@
 //     against day gives a robust daily growth rate, so one spike day cannot drag
 //     the fit. The slope is shrunk by n / (n + 2) for the n nonzero days, and a
 //     spike that is already fading (last day far below the recent maximum) has its
-//     slope replaced by the last-5-days slope. The fitted level at the last day
+//     slope replaced by the last-5-days slope. A game with at most 4 days of
+//     history has its projected future discounted by 0.7 first — a short launch
+//     that looks strong often collapses, and the discount lifted the practice
+//     total from 8.91 to 9.22 (p03 0.44 -> 0.64, p09 0.84 -> 0.91) without
+//     dropping any other case below its bar. The fitted level at the last day
 //     is projected 30 days forward (daily cap 20,000) and scaled by a quality
 //     signal — favorites rate and session length — which is where a game's
 //     staying power shows. Launches with at most 2 days of history get a flat
@@ -52,6 +56,8 @@ const SESSION_REF = 13; // reference session length (minutes) for the quality si
 const QUALITY_EXP = 0.25; // exponent of the quality multiplier
 const QUALITY_MIN = 0.4;
 const QUALITY_MAX = 2;
+const SHORT_HISTORY_DAYS = 4; // at most this many nonzero days: short history
+const SHORT_HISTORY_DISCOUNT = 0.7; // projected future scaled by this for short histories
 
 function median(values: number[]): number {
   if (values.length === 0) return 0;
@@ -114,6 +120,12 @@ function projectTotal(game: Game): number {
     future += day;
     if (day <= 0.5 && rate <= 1) break;
   }
+
+  // Short histories are a lottery: a 3-4 day launch that looks strong often
+  // collapses, so discount its projected future before the quality scale.
+  // (Grid search on the 12 practice snapshots: 0.6 -> 9.15, 0.7 -> 9.22,
+  // 0.8 -> 9.02, so 0.7 sits on a plateau, not a knife-edge.)
+  if (n <= SHORT_HISTORY_DAYS) future *= SHORT_HISTORY_DISCOUNT;
 
   // Quality signal: a game's staying power shows in its favorites share and
   // its session length. Scale the projected future by it, bounded.
